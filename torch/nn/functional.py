@@ -36,6 +36,7 @@ ScalingType.__module__ = "torch.nn.functional"
 SwizzleType.__module__ = "torch.nn.functional"
 
 if TYPE_CHECKING:
+    from torch.nn.modules.linear_cross_entropy import LinearCrossEntropyOptions
     from torch.types import _dtype as DType
 else:
     # The JIT doesn't understand Union, nor torch.dtype here
@@ -3662,6 +3663,7 @@ def linear_cross_entropy(
     reduction: str = "mean",
     ignore_index: int | None = None,
     label_smoothing: float = 0.0,
+    options: "LinearCrossEntropyOptions | None" = None,
 ) -> Tensor:
     r"""Compute the cross entropy loss between inputs, transformed linearly, and target.
 
@@ -3709,6 +3711,66 @@ def linear_cross_entropy(
             Architecture for Computer Vision
             <https://arxiv.org/abs/1512.00567>`__.
             Default: :math:`0.0`.
+        options (LinearCrossEntropyOptions, optional): Specify
+            chunking strategy options, see
+            :class:`~torch.nn.LinearCrossEntropyOptions`
+            for more details. Enabling chunking will decrease the
+            memory usage.  To enable reference implementation of
+            ``linear_cross_entropy``, use `options=None`. Default:
+            ``None``. See the autograd / compile note below for
+            which higher-level APIs (``torch.compile``,
+            ``torch.func.grad``, ``torch.func.vmap(grad(...))``,
+            higher-order or forward-mode AD) only work on the
+            ``options=None`` reference path.
+
+    .. note::
+        **Autograd, functional-transform and ``torch.compile``
+        limitations of the chunked path**
+
+        When ``options`` is a
+        :class:`~torch.nn.LinearCrossEntropyOptions` instance,
+        ``linear_cross_entropy`` dispatches to a chunked op that
+        precomputes ``grad_input`` and ``grad_linear_weight`` inside
+        forward and consumes them via in-place mutation in
+        backward. This is what makes the chunking memory-efficient,
+        but it places the op outside the standard autograd contract
+        that several higher-level APIs assume. Specifically:
+
+        - **Higher-order AD** (``torch.autograd.grad(...,
+          create_graph=True)``, ``torch.func.grad(torch.func.grad(...))``,
+          ``torch.func.hessian``): the chunked op produces only
+          first-order derivatives.
+        - **Forward-mode AD** (``torch.func.jvp``, ``torch.func.jacfwd``):
+          no jvp formula is registered.
+        - **Composable function transforms that build on jvp / vjp**
+          (``torch.func.vjp``, ``torch.func.vmap(grad(...))``, and
+          higher-order combinations like ``jvpvjp`` / ``vjpvjp``):
+          only partial support; standard
+          ``output.backward()`` works but
+          ``torch.func.grad`` / ``vmap(grad(...))`` does not.
+        - **``torch.compile`` / Inductor lowering**: the chunked
+          custom op has no Inductor lowering. Models compiled with
+          ``torch.compile`` will fall back to eager execution at
+          this op (correctness preserved; no compile-time speedup
+          at the chunked step). Additionally, under
+          ``torch.compile`` the default-mode (in-place
+          gradient-buffer) backward's second-call guard cannot be
+          enforced (Dynamo's autograd tracing does not preserve
+          the Python-level ctx mutation that signals "consumed").
+          To keep double-backward correct under compile,
+          ``linear_cross_entropy`` internally derives a new
+          ``options`` with ``allow_retain_graph=True`` when called
+          from a compiled region and emits a one-time warning so
+          the per-call extra-allocation cost is visible.
+        - **TorchScript scripting**:
+          :class:`LinearCrossEntropyOptions` is a Python dataclass
+          and not scriptable.
+
+        The reference path (``options=None``) is the standard
+        ``linear`` + ``cross_entropy`` composition and supports
+        all of the APIs above. Use ``options=None`` when you need
+        them; use the chunked path when you need its peak-memory
+        savings at long context / large vocabulary.
 
     Shape:
         - Input: :math:`(in_features)` or :math:`(N, in\_features)`.
@@ -3750,6 +3812,7 @@ def linear_cross_entropy(
             reduction=reduction,
             ignore_index=ignore_index,
             label_smoothing=label_smoothing,
+            options=options,
         )
     if input.dim() < 1 or input.dim() > 2:
         raise RuntimeError(
@@ -3785,11 +3848,102 @@ def linear_cross_entropy(
         )
     ignore_index = ignore_index if ignore_index is not None else -100
 
+    # K-dim loss (out_features != ()) falls back to the reference
+    # cross_entropy: the chunked op runs softmax over the full
+    # linear_weight.shape[0], not per-position over the num_classes
+    # axis.
+    if (
+        options is not None
+        and reduction in {"mean", "sum"}
+        and label_smoothing == 0.0
+        and target.dtype == torch.int64
+        and not out_features
+    ):
+        if input.dim() == 2:
+            num_batches = input.shape[0]
+            has_batches = True
+        else:
+            num_batches = 1
+            has_batches = False
+            input = input.unsqueeze(0)
+            target = target.unsqueeze(0)
+
+        # Cross into ``LinearCrossEntropyOptions``' internal-API
+        # contract: ``_adjust`` resolves "auto" sentinels, picks
+        # ``batch_chunk_size``, and substitutes ``acc_dtype=None``,
+        # returning a fully concrete options instance for the op
+        # call below. The leading underscore reflects "not for end
+        # users"; this call site is the documented consumer.
+        # Signature changes must be kept in sync with the method's
+        # docstring in ``torch/nn/modules/linear_cross_entropy.py``.
+        options = options._adjust(
+            num_batches,
+            in_features,
+            num_classes,
+            input.dtype,
+            input.device,
+        )
+
+        # Under torch.compile, force ``allow_retain_graph=True`` even
+        # if the user left it at False. The default-mode chunked
+        # backward signals "second backward not supported" via a
+        # Python-level ``ctx._gi = None`` mutation, which Dynamo's
+        # autograd tracing does not preserve. Without this override,
+        # double-backward under torch.compile would silently return
+        # ``original_grad * grad_output_first_call * grad_output_second_call``
+        # (the in-place ``mul_`` from the first backward stays
+        # visible to the second). Forcing the retain-graph path
+        # uses non-mutating multiplies and is correct under both
+        # single- and double-backward at the cost of one extra
+        # gradient-sized allocation per call.
+        if not options.allow_retain_graph and torch.compiler.is_compiling():
+            import warnings as _warnings
+
+            _warnings.warn(
+                "linear_cross_entropy: forcing "
+                "allow_retain_graph=True under torch.compile because "
+                "the chunked op's default-mode second-backward guard "
+                "cannot be enforced under Dynamo tracing. This adds "
+                "one gradient-sized allocation per call. To silence "
+                "this warning, construct options with "
+                "``LinearCrossEntropyOptions(allow_retain_graph=True, ...)``.",
+                stacklevel=2,
+            )
+            import dataclasses as _dataclasses
+
+            options = _dataclasses.replace(options, allow_retain_graph=True)
+
+        # Local import: a top-level import here would trigger
+        # a circular init through torch.library.custom_op.
+        from torch.nn.modules.linear_cross_entropy import (
+            _linear_cross_entropy_batch_chunked,
+        )
+
+        result = _linear_cross_entropy_batch_chunked(
+            input,
+            linear_weight,
+            target,
+            weight,
+            reduction,
+            ignore_index,
+            label_smoothing,
+            options.batch_chunk_size,
+            options.acc_policy,
+            options.acc_dtype,
+            options.allow_retain_graph,
+            input.requires_grad,
+            linear_weight.requires_grad,
+        )[0]
+
+        if not has_batches:
+            result = result.squeeze(0)
+        return result
+
     if out_features:
-        # reshape linear_weight to 2D required by linear
         linear_weight = linear_weight.reshape(
             (math.prod(out_features, start=num_classes), in_features)
         )
+
     logits = linear(input, linear_weight)
     # recover logits shape that corresponds to the shape of specified
     # linear_weight:

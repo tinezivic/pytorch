@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 import math
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 from typing_extensions import deprecated
 
 from torch import Tensor
@@ -10,6 +11,9 @@ from .distance import PairwiseDistance
 from .linear import Linear
 from .module import Module
 
+
+if TYPE_CHECKING:
+    from torch.nn.modules.linear_cross_entropy import LinearCrossEntropyOptions
 
 __all__ = [
     "L1Loss",
@@ -1445,6 +1449,45 @@ class LinearCrossEntropyLoss(_WeightedLoss):
             Computer Vision
             <https://arxiv.org/abs/1512.00567>`__.
             Default: :math:`0.0`.
+        options (LinearCrossEntropyOptions, optional): Specify
+            chunking strategy options, see
+            :class:`~torch.nn.LinearCrossEntropyOptions`
+            for more details. To enable reference implementation of
+            linear_cross_entropy with chunking disabled, use
+            `options=None`. Note: passing a non-``None`` ``options``
+            makes the module incompatible with
+            :func:`torch.jit.script`; see the note below.
+
+    .. note::
+        **TorchScript compatibility:** ``LinearCrossEntropyLoss``
+        instances with ``options=None`` are scriptable via
+        :func:`torch.jit.script`. Passing a
+        :class:`~torch.nn.LinearCrossEntropyOptions` instance is
+        **not** supported under TorchScript because
+        :class:`LinearCrossEntropyOptions` is a Python dataclass
+        and not itself scriptable; ``options`` is therefore
+        deliberately excluded from this module's
+        ``__constants__``. If you need to script a model containing
+        this loss, leave ``options`` at its default ``None`` (which
+        runs the unchunked reference path) or move the chunked
+        call out of the scripted region.
+
+    .. note::
+        **Autograd, functional-transform and ``torch.compile``
+        limitations of the chunked path:** when ``options`` is set,
+        the underlying op precomputes gradients in forward and
+        consumes them in-place during backward. Standard
+        ``loss.backward()`` works as usual, but
+        :func:`torch.compile` falls back to eager at this op, and
+        :func:`torch.func.grad`, :func:`torch.func.jvp`,
+        higher-order AD and ``torch.func.vmap(grad(...))`` do not
+        work on the chunked path. Use ``options=None`` when those
+        APIs are needed. Under :func:`torch.compile` the
+        ``allow_retain_graph`` field is also auto-promoted to
+        ``True`` so the second-backward guard stays correct, with
+        a one-time warning. See the corresponding note in
+        :func:`torch.nn.functional.linear_cross_entropy` for the
+        full list of affected transforms.
 
     Shape:
         - Input: Shape :math:`(in_features)`, :math:`(N, in_features)`.
@@ -1483,6 +1526,10 @@ class LinearCrossEntropyLoss(_WeightedLoss):
         >>> output.backward()
     """
 
+    # ``options`` is intentionally NOT in ``__constants__``: it is a
+    # Python dataclass (``LinearCrossEntropyOptions``) and not
+    # TorchScript-scriptable. This BC implication is documented in
+    # the class docstring's "TorchScript compatibility" note.
     __constants__ = [
         "num_classes",
         "out_features",
@@ -1495,6 +1542,7 @@ class LinearCrossEntropyLoss(_WeightedLoss):
     reduction: str
     ignore_index: int | None
     label_smoothing: float
+    options: "LinearCrossEntropyOptions | None"
 
     def __init__(
         self,
@@ -1508,6 +1556,7 @@ class LinearCrossEntropyLoss(_WeightedLoss):
         weight: Tensor | None = None,
         ignore_index: int | None = None,
         label_smoothing: float = 0.0,
+        options: "LinearCrossEntropyOptions | None" = None,
     ) -> None:
         if weight is not None and weight.shape != (num_classes,):
             raise RuntimeError(
@@ -1536,13 +1585,14 @@ class LinearCrossEntropyLoss(_WeightedLoss):
             device=device,
             dtype=dtype,
         )
+        self.options = options
 
     def forward(self, input: Tensor, target: Tensor) -> Tensor:
         """Runs the forward pass."""
         linear_weight = self.linear.weight.reshape(
             (self.num_classes, *self.out_features, self.linear.in_features)
         )
-        return F.linear_cross_entropy(  # pyrefly: ignore [missing-attribute]
+        return F.linear_cross_entropy(
             input,
             linear_weight,
             target,
@@ -1550,6 +1600,7 @@ class LinearCrossEntropyLoss(_WeightedLoss):
             reduction=self.reduction,
             ignore_index=self.ignore_index,
             label_smoothing=self.label_smoothing,
+            options=self.options,
         )
 
     def extra_repr(self) -> str:
@@ -1559,7 +1610,8 @@ class LinearCrossEntropyLoss(_WeightedLoss):
             f" out_features={self.out_features},"
             f" reduction={self.reduction},"
             f" ignore_index={self.ignore_index},"
-            f" label_smoothing={self.label_smoothing}"
+            f" label_smoothing={self.label_smoothing},"
+            f" options={self.options}"
         )
 
 
