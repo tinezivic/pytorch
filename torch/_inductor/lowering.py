@@ -6674,7 +6674,6 @@ def _make_reduction_inner(
 ):
     # For argmax/argmin on CPU, make non-contiguous tensors contiguous.
     # The C++ backend iterates in memory order not logical order.
-    # GitHub issue: #183894
     if (
         reduction_type in ("argmax", "argmin")
         and is_cpu(x)
@@ -6769,8 +6768,9 @@ def _make_reduction_inner(
 
 def make_reduction(reduction_type: ReductionType, override_return_dtype=None):
     def inner(x, axis=None, keepdims=False, *, dtype=None):
-        # For boolean tensors on Triton, cast to int32 for correct comparison.
-        # See https://github.com/pytorch/pytorch/issues/174069
+        # For argmax/argmin on boolean tensors, cast to int32 first to ensure
+        # correct comparison in Triton. See https://github.com/pytorch/pytorch/issues/174069
+        # Only apply on Triton backend; MPS handles bool comparisons natively.
         if (
             reduction_type in ("argmax", "argmin")
             and x.get_dtype() == torch.bool
