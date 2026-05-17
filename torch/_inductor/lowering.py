@@ -66,6 +66,7 @@ from .ir import (
     ExpandView,
     IndexingConstant,
     IRNode,
+    is_cpu,
     is_triton,
     MutableBox,
     OnlineSoftmaxReduction,
@@ -73,7 +74,9 @@ from .ir import (
     PermuteView,
     Pointwise,
     Reduction,
+    ReinterpretView,
     SqueezeView,
+    StorageBox,
     TensorBox,
     validate_ir,
     View,
@@ -6669,6 +6672,22 @@ def _validate_reduction_axis(x, axis):
 def _make_reduction_inner(
     x, *, axis, keepdims, dtype, override_return_dtype, reduction_type=None
 ):
+    # For argmax/argmin on CPU, make non-contiguous tensors contiguous.
+    # The C++ backend iterates in memory order not logical order.
+    # GitHub issue: #183894
+    if (
+        reduction_type in ("argmax", "argmin")
+        and is_cpu(x)
+        and isinstance(x.data, (PermuteView, ReinterpretView, StorageBox))
+    ):
+        try:
+            layout = x.get_layout()
+            if not layout.is_contiguous():
+                x = ir.ExternKernel.require_contiguous(clone(x))
+        except (AttributeError, NotImplementedError):
+            if isinstance(x.data, PermuteView):
+                x = ir.ExternKernel.require_contiguous(clone(x))
+
     if dtype is not None:
         x = to_dtype(x, dtype)
     size = x.get_size()
@@ -6750,9 +6769,8 @@ def _make_reduction_inner(
 
 def make_reduction(reduction_type: ReductionType, override_return_dtype=None):
     def inner(x, axis=None, keepdims=False, *, dtype=None):
-        # For argmax/argmin on boolean tensors, cast to int32 first to ensure
-        # correct comparison in Triton. See https://github.com/pytorch/pytorch/issues/174069
-        # Only apply on Triton backend; MPS handles bool comparisons natively.
+        # For boolean tensors on Triton, cast to int32 for correct comparison.
+        # See https://github.com/pytorch/pytorch/issues/174069
         if (
             reduction_type in ("argmax", "argmin")
             and x.get_dtype() == torch.bool
